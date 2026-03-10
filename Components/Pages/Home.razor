@@ -1,0 +1,150 @@
+﻿@page "/"
+@rendermode InteractiveServer
+@using FacialRecognition.Hubs
+@using FacialRecognition.Models
+@using Microsoft.AspNetCore.SignalR.Client
+@inject IJSRuntime JS
+@inject NavigationManager Nav
+@implements IAsyncDisposable
+
+<PageTitle>Face Recognition — Live Feed</PageTitle>
+
+<div class="page-wrapper">
+
+    <header class="app-header">
+        <div class="app-logo">
+            <span class="logo-icon">👁</span>
+            <span class="logo-text">FaceID</span>
+        </div>
+        <nav class="app-nav">
+            <a href="/" class="nav-btn active">📹 Live</a>
+            <a href="/enrol" class="nav-btn">➕ Enrol</a>
+        </nav>
+    </header>
+
+    <main class="main-content">
+
+        <!-- Status bar -->
+        <div class="status-bar">
+            <span class="status-badge @(IsConnected ? "badge-ok" : "badge-err")">
+                @(IsConnected ? "● Connected" : "○ Disconnected")
+            </span>
+            <span class="status-badge badge-info">📷 @CameraStatus</span>
+            @if (FaceCount > 0)
+            {
+                <span class="status-badge badge-ok">😊 @FaceCount face@(FaceCount == 1 ? "" : "s")</span>
+                <span class="status-badge badge-ok">✅ @KnownCount known</span>
+            }
+            else
+            {
+                <span class="status-badge badge-muted">No faces</span>
+            }
+            <span class="status-badge badge-muted">⚡ @Fps fps</span>
+        </div>
+
+        <!-- Video panel -->
+        <div class="video-panel">
+            <video id="webcamVideo" autoplay muted playsinline class="webcam-feed"></video>
+            <canvas id="faceOverlay" class="face-overlay"></canvas>
+
+            @if (!CameraStarted)
+            {
+                <div class="camera-prompt">
+                    <button class="btn-primary" @onclick="StartCameraAsync">📷 Start Camera</button>
+                </div>
+            }
+        </div>
+
+        @if (!string.IsNullOrEmpty(StatusMessage))
+        {
+            <p class="info-message">@StatusMessage</p>
+        }
+    </main>
+</div>
+
+@code {
+    private HubConnection? _hub;
+    private DotNetObjectReference<Home>? _dotnetRef;
+    private bool _cameraStarted;
+
+    private bool IsConnected => _hub?.State == HubConnectionState.Connected;
+    private bool CameraStarted => _cameraStarted;
+    private string CameraStatus = "Off";
+    private string StatusMessage = string.Empty;
+    private int FaceCount;
+    private int KnownCount;
+    private int Fps;
+    private System.Threading.Timer? _fpsTimer;
+
+    protected override async Task OnAfterRenderAsync(bool firstRender)
+    {
+        if (!firstRender) return;
+
+        _hub = new HubConnectionBuilder()
+            .WithUrl(Nav.ToAbsoluteUri("/camerahub"))
+            .WithAutomaticReconnect()
+            .Build();
+
+        _hub.On<List<FaceResult>>("ReceiveFaces", async faces =>
+        {
+            FaceCount = faces.Count;
+            KnownCount = faces.Count(f => f.IsKnown);
+
+            // Trigger action hook for known persons
+            await InvokeAsync(StateHasChanged);
+            await JS.InvokeVoidAsync("cameraInterop.drawFaces", faces);
+        });
+
+        await _hub.StartAsync();
+
+        // FPS tick every second
+        _fpsTimer = new System.Threading.Timer(async _ =>
+        {
+            Fps = await JS.InvokeAsync<int>("cameraInterop.getFps");
+            await InvokeAsync(StateHasChanged);
+        }, null, 1000, 1000);
+
+        StateHasChanged();
+    }
+
+    private async Task StartCameraAsync()
+    {
+        _dotnetRef = DotNetObjectReference.Create(this);
+        var started = await JS.InvokeAsync<bool>("cameraInterop.startCamera", "webcamVideo", "faceOverlay", _dotnetRef);
+        if (started)
+        {
+            _cameraStarted = true;
+            CameraStatus = "Active";
+            StatusMessage = string.Empty;
+            await JS.InvokeVoidAsync("cameraInterop.startCapturing", 100);
+        }
+        else
+        {
+            CameraStatus = "Error";
+            StatusMessage = "⚠️ Could not access camera. Please allow camera permissions.";
+        }
+        StateHasChanged();
+    }
+
+    [JSInvokable]
+    public async Task OnFrameReady(string base64Jpeg)
+    {
+        if (_hub?.State == HubConnectionState.Connected)
+        {
+            try { await _hub.SendAsync("SendFrame", base64Jpeg); }
+            catch { /* ignore transient errors */ }
+        }
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        _fpsTimer?.Dispose();
+        await JS.InvokeVoidAsync("cameraInterop.stopCamera");
+        _dotnetRef?.Dispose();
+        if (_hub != null)
+        {
+            await _hub.StopAsync();
+            await _hub.DisposeAsync();
+        }
+    }
+}

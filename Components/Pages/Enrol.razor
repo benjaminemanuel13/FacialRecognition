@@ -1,0 +1,227 @@
+@page "/enrol"
+@rendermode InteractiveServer
+@using FacialRecognition.Data
+@using FacialRecognition.Services
+@using Microsoft.AspNetCore.SignalR.Client
+@inject IJSRuntime JS
+@inject PersonService PersonService
+@inject NavigationManager Nav
+@implements IAsyncDisposable
+
+<PageTitle>Enrol Person — FaceID</PageTitle>
+
+<div class="page-wrapper">
+
+    <header class="app-header">
+        <div class="app-logo">
+            <span class="logo-icon">👁</span>
+            <span class="logo-text">FaceID</span>
+        </div>
+        <nav class="app-nav">
+            <a href="/" class="nav-btn">📹 Live</a>
+            <a href="/enrol" class="nav-btn active">➕ Enrol</a>
+        </nav>
+    </header>
+
+    <main class="main-content enrol-layout">
+
+        <!-- Left: Camera & capture -->
+        <section class="enrol-camera-panel">
+            <h2 class="section-title">📸 Capture Samples</h2>
+
+            <div class="video-panel" style="max-width:400px;">
+                <video id="enrolVideo" autoplay muted playsinline class="webcam-feed"></video>
+            </div>
+
+            @if (!_cameraStarted)
+            {
+                <button class="btn-primary" @onclick="StartCameraAsync">📷 Start Camera</button>
+            }
+            else
+            {
+                <div class="enrol-controls">
+                    <input class="name-input" @bind="_personName" @bind:event="oninput"
+                           placeholder="Enter person's name…" maxlength="50" />
+
+                    <button class="btn-secondary" @onclick="CaptureSampleAsync"
+                            disabled="@(string.IsNullOrWhiteSpace(_personName) || _samples.Count >= MaxSamples)">
+                        📸 Capture Sample (@_samples.Count / @MaxSamples)
+                    </button>
+
+                    <button class="btn-primary" @onclick="SavePersonAsync"
+                            disabled="@(string.IsNullOrWhiteSpace(_personName) || _samples.Count == 0 || _saving)">
+                        @(_saving ? "⏳ Saving…" : "💾 Save Person")
+                    </button>
+                </div>
+
+                @if (_samples.Count > 0)
+                {
+                    <div class="sample-thumbs">
+                        @foreach (var thumb in _sampleThumbs)
+                        {
+                            <img src="data:image/jpeg;base64,@thumb" class="thumb" alt="face sample" />
+                        }
+                    </div>
+
+                    <div class="progress-bar-wrap">
+                        <div class="progress-bar" style="width:@(_samples.Count * 100 / MaxSamples)%"></div>
+                    </div>
+                    <p class="info-message">@_samples.Count of @MaxSamples samples captured</p>
+                }
+            }
+
+            @if (!string.IsNullOrEmpty(_message))
+            {
+                <p class="info-message @(_isError ? "error-message" : "")">@_message</p>
+            }
+        </section>
+
+        <!-- Right: Enrolled persons list -->
+        <section class="enrol-list-panel">
+            <h2 class="section-title">👥 Enrolled Persons</h2>
+
+            @if (_persons.Count == 0)
+            {
+                <p class="muted-text">No people enrolled yet.</p>
+            }
+            else
+            {
+                <ul class="person-list">
+                    @foreach (var person in _persons)
+                    {
+                        <li class="person-card">
+                            <div class="person-info">
+                                <span class="person-avatar">🧑</span>
+                                <div>
+                                    <span class="person-name">@person.Name</span>
+                                    <span class="person-meta">@person.FaceSamples.Count sample@(person.FaceSamples.Count == 1 ? "" : "s") · Added @person.CreatedAt.ToLocalTime().ToString("dd MMM yyyy")</span>
+                                </div>
+                            </div>
+                            <button class="btn-danger" @onclick="() => DeletePersonAsync(person.Id)"
+                                    title="Delete @person.Name">🗑</button>
+                        </li>
+                    }
+                </ul>
+            }
+        </section>
+
+    </main>
+</div>
+
+@code {
+    private const int MaxSamples = 10;
+
+    private HubConnection? _hub;
+    private bool _cameraStarted;
+    private string _personName = string.Empty;
+    private readonly List<byte[]> _samples = new();
+    private readonly List<string> _sampleThumbs = new();
+    private string _message = string.Empty;
+    private bool _isError;
+    private bool _saving;
+    private List<Person> _persons = new();
+
+    protected override async Task OnInitializedAsync()
+    {
+        await RefreshPersonsAsync();
+    }
+
+    protected override async Task OnAfterRenderAsync(bool firstRender)
+    {
+        if (!firstRender) return;
+        _hub = new HubConnectionBuilder()
+            .WithUrl(Nav.ToAbsoluteUri("/camerahub"))
+            .WithAutomaticReconnect()
+            .Build();
+        await _hub.StartAsync();
+    }
+
+    private async Task StartCameraAsync()
+    {
+        await JS.InvokeVoidAsync("cameraInterop.startCamera", "enrolVideo", "faceOverlay_unused", null);
+        _cameraStarted = true;
+    }
+
+    private async Task CaptureSampleAsync()
+    {
+        if (_samples.Count >= MaxSamples) return;
+
+        // Grab a full frame from the webcam
+        var base64Frame = await JS.InvokeAsync<string?>("cameraInterop.captureEnrolFrame");
+        if (string.IsNullOrEmpty(base64Frame))
+        {
+            _message = "⚠️ Could not capture frame.";
+            _isError = true;
+            return;
+        }
+
+        // Send to the hub — it detects, crops, resizes and equalises the face
+        string? thumbBase64 = null;
+        if (_hub?.State == HubConnectionState.Connected)
+        {
+            try { thumbBase64 = await _hub.InvokeAsync<string?>("CaptureSample", base64Frame); }
+            catch { /* fall through to error */ }
+        }
+
+        if (string.IsNullOrEmpty(thumbBase64))
+        {
+            _message = "⚠️ No face detected in frame — please look directly at the camera.";
+            _isError = true;
+            return;
+        }
+
+        _samples.Add(Convert.FromBase64String(thumbBase64));
+        _sampleThumbs.Add(thumbBase64);
+        _message = string.Empty;
+        _isError = false;
+    }
+
+    private async Task SavePersonAsync()
+    {
+        if (string.IsNullOrWhiteSpace(_personName) || _samples.Count == 0) return;
+        _saving = true;
+        _message = "Training model…";
+        _isError = false;
+        StateHasChanged();
+
+        try
+        {
+            await PersonService.EnrolPersonAsync(_personName.Trim(), _samples);
+            _message = $"✅ '{_personName}' enrolled successfully with {_samples.Count} samples!";
+            _personName = string.Empty;
+            _samples.Clear();
+            _sampleThumbs.Clear();
+            await RefreshPersonsAsync();
+        }
+        catch (Exception ex)
+        {
+            _message = $"❌ Error: {ex.Message}";
+            _isError = true;
+        }
+        finally
+        {
+            _saving = false;
+        }
+    }
+
+    private async Task DeletePersonAsync(int personId)
+    {
+        await PersonService.DeletePersonAsync(personId);
+        await RefreshPersonsAsync();
+    }
+
+    private async Task RefreshPersonsAsync()
+    {
+        _persons = await PersonService.GetAllPersonsAsync();
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        await JS.InvokeVoidAsync("cameraInterop.stopCamera");
+        if (_hub != null)
+        {
+            await _hub.StopAsync();
+            await _hub.DisposeAsync();
+        }
+    }
+}
